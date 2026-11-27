@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas — Face ID</title>
+<script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+<style>
+  :root { --bg: #ffffff; --fg: #111; --muted: #666; --accent: #2b6de8; --card: #f4f6fa; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #17181c; --fg: #f2f2f2; --muted: #9aa; --accent: #5b8ef5; --card: #23252b; } }
+  body { margin: 0; padding: 20px 16px; font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .card { background: var(--card); border-radius: 14px; padding: 14px; margin: 12px 0; white-space: pre-wrap; word-break: break-word; }
+  button { width: 100%; padding: 15px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-size: 17px; font-weight: 600; }
+  button:disabled { opacity: .5; }
+  p.small { color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<h1 id="title">Atlas</h1>
+<div class="card" id="what"></div>
+<button id="go" disabled>…</button>
+<p class="small" id="status"></p>
+<script>
+// Page de validation d'Atlas, ouverte dans Telegram. Elle ne contient aucun secret.
+// Inscription : une clé est créée sur CE téléphone et rangée dans son coffre biométrique (Face ID).
+// Validation : Face ID ouvre le coffre, la clé signe la demande exacte, et la signature part à Atlas
+// par Telegram (sendData). La clé ne quitte jamais le téléphone ; Atlas ne garde que sa partie publique.
+const tg = window.Telegram.WebApp;
+const bm = tg.BiometricManager;
+const q = new URLSearchParams(location.search);
+const mode = q.get("m"); // enroll | approve
+const $ = (id) => document.getElementById(id);
+const status = (t) => ($("status").textContent = t);
+tg.ready();
+tg.expand();
+
+const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const enc = (s) => new TextEncoder().encode(s);
+const ALG = { name: "ECDSA", namedCurve: "P-256" };
+const SIGN = { name: "ECDSA", hash: "SHA-256" };
+
+function authenticate(reason) {
+  return new Promise((resolve) => bm.authenticate({ reason }, (ok, token) => resolve(ok ? token : null)));
+}
+
+async function enroll() {
+  if (!bm.isAccessGranted) {
+    const granted = await new Promise((r) => bm.requestAccess({ reason: "Atlas utilise Face ID pour valider ses envois." }, r));
+    if (!granted) return status("Face ID refusé. Réglages : autorise la biométrie pour ce bot.");
+  }
+  const keys = await crypto.subtle.generateKey(ALG, true, ["sign", "verify"]);
+  const priv = JSON.stringify(await crypto.subtle.exportKey("jwk", keys.privateKey));
+  const pub = await crypto.subtle.exportKey("jwk", keys.publicKey);
+  const saved = await new Promise((r) => bm.updateBiometricToken(priv, r));
+  if (!saved) return status("Impossible d'enregistrer la clé dans le coffre du téléphone.");
+  // Preuve : on relit la clé par Face ID et on signe le défi d'inscription.
+  const token = await authenticate("Confirme l'inscription de Face ID pour Atlas");
+  if (!token) return status("Face ID non confirmé.");
+  const key = await crypto.subtle.importKey("jwk", JSON.parse(token), ALG, false, ["sign"]);
+  const sig = await crypto.subtle.sign(SIGN, key, enc(`atlas-enroll|${q.get("n")}|${bm.deviceId}`));
+  tg.sendData(JSON.stringify({ t: "enroll", n: q.get("n"), dev: bm.deviceId, pub: { kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y }, sig: b64u(sig) }));
+}
+
+async function approve() {
+  if (!bm.isBiometricTokenSaved) return status("Face ID n'est pas encore installé sur ce téléphone : envoie /faceid à Atlas.");
+  const token = await authenticate("Valider : " + (q.get("l") || "action d'Atlas").slice(0, 100));
+  if (!token) return status("Face ID non validé : rien n'est envoyé.");
+  const key = await crypto.subtle.importKey("jwk", JSON.parse(token), ALG, false, ["sign"]);
+  const sig = await crypto.subtle.sign(SIGN, key, enc(`atlas-approval|${q.get("id")}|${q.get("fp")}|${bm.deviceId}`));
+  tg.sendData(JSON.stringify({ t: "approve", id: q.get("id"), fp: q.get("fp"), dev: bm.deviceId, sig: b64u(sig) }));
+}
+
+bm.init(() => {
+  if (!bm.isBiometricAvailable) {
+    $("what").textContent = "Ce téléphone n'offre pas la biométrie à Telegram (Face ID désactivé ou non disponible).";
+    return;
+  }
+  const button = $("go");
+  if (mode === "enroll") {
+    $("title").textContent = "Installer Face ID pour Atlas";
+    $("what").textContent = "Une clé va être créée sur ce téléphone et rangée derrière Face ID. Ensuite, chaque envoi d'email (et chaque action sensible) se validera d'un regard.";
+    button.textContent = "Installer Face ID";
+    button.onclick = () => { button.disabled = true; enroll().catch((e) => status("Erreur : " + e.message)); };
+  } else {
+    $("title").textContent = "Valider avec Face ID";
+    $("what").textContent = q.get("l") || "Action d'Atlas";
+    button.textContent = "Valider avec Face ID";
+    button.onclick = () => { button.disabled = true; approve().catch((e) => status("Erreur : " + e.message)); };
+  }
+  button.disabled = false;
+});
+</script>
+</body>
+</html>
